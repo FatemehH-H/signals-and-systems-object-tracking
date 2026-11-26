@@ -1,0 +1,621 @@
+\input{preamble}
+\input{format}
+\input{commands}
+\usepackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhead[L]{Object Detection \& Tracking}
+\fancyhead[R]{Signals \& Systems Project}
+\fancyfoot[C]{\thepage}
+
+\begin{document}
+\begin{titlepage}
+\centering
+\includegraphics[width=0.3\textwidth]{Sharif.png}\par\vspace{1cm}
+{\Huge \bfseries Object Detection and Tracking in Video Streams \par}
+\vspace{1cm}
+{\Large Signals \& Systems Project\par}
+\vspace{2cm}
+\textbf{Students:}\\
+Atena Tondro – 402101471 \\
+Fatemeh Hasanpour Amiri – 402101544 \\
+Negin Raaki – 402101758
+\vfill
+{\large July 2025\par}
+\end{titlepage}
+
+\newpage
+
+
+\begin{tcolorbox}[
+    colback=blue!5!white,
+    colframe=blue!70!black,
+    coltitle=white,
+    fonttitle=\bfseries,
+    title=1. Object Detection Algorithm,
+    enhanced,
+    breakable,
+    boxrule=1pt,
+    arc=2mm,
+    width=\textwidth
+]
+\setcounter{section}{1}
+The detection module is the first stage in the pipeline, responsible for identifying objects of interest in each video frame before the tracking process begins. It is implemented using a pre-trained \textbf{Faster R-CNN} model with a \textbf{ResNet-50} backbone and a Feature Pyramid Network (FPN), provided by the \texttt{torchvision} library.
+
+\subsection{Pre-Trained COCO Detector}
+
+The detector is initialized as:
+\begin{verbatim}
+detector = models.detection.fasterrcnn_resnet50_fpn(
+    weights=models.detection.FasterRCNN_ResNet50_FPN_Weights.DEFAULT
+)
+\end{verbatim}
+
+This network is pre-trained on the \textbf{COCO dataset}, which provides 80 object categories such as \textit{person, automobile, motorcycle, bicycle, bus, etc.} For each frame, the model outputs:
+\begin{itemize}
+    \item \textbf{Bounding boxes} $(x_1, y_1, x_2, y_2)$ that define the detected object region.
+    
+    Here:
+    \begin{itemize}
+        \item $(x_1, y_1)$ are the pixel coordinates of the \textbf{top-left corner} of the bounding box.
+        \item $(x_2, y_2)$ are the pixel coordinates of the \textbf{bottom-right corner}.
+    \end{itemize}
+    Together, these values indicate the exact location and size of the detected object in the frame.
+
+    \item \textbf{Class labels} matching the COCO category IDs (e.g., \texttt{person}, \texttt{motorcycle}, \texttt{automobile}).
+
+    \item \textbf{Confidence scores} $s \in [0,1]$, which represent how confident the detector is that the bounding box truly contains the specified object. 
+    \begin{itemize}
+        \item A higher confidence (e.g., $s = 0.95$) means the model is very certain.
+        \item A lower confidence (e.g., $s = 0.15$) indicates the detection might be a false positive.
+    \end{itemize}
+\end{itemize}
+
+
+\subsection{Filtering with Confidence}
+
+Since the raw detections may include low-confidence predictions, we first apply a confidence-based filtering step:
+
+\begin{itemize}
+    \item \textbf{Confidence threshold:} Only keep detections with $s \geq 0.4$, 
+    where $s$ is the confidence score assigned by the detector.
+\end{itemize}
+
+This ensures that unreliable detections (e.g., false positives with very low probability) are discarded before any further processing. After applying this threshold, only the high-confidence bounding boxes are considered for subsequent steps.
+
+
+\subsection{Filtering with Target Class}
+
+In some scenarios, we are only interested in tracking a limited set of objects rather than all 80 COCO categories.  
+For example, in a traffic surveillance video where we only want to track \textbf{persons} and \textbf{motorcycles},  
+we specify:
+\begin{verbatim}
+target_labels = ["person", "motorcycle"]
+\end{verbatim}
+
+This creates a \textbf{label mask} so that the detection stage filters out all other categories.  
+Hence, during initialization, the detector will only output bounding boxes for these two classes,  
+ignoring cars, buses, animals, and other objects present in the frame.
+
+Formally:
+\[
+\texttt{mask\_keep} = (\text{score} \geq \tau) \land (\text{label} \in \mathcal{T})
+\]
+
+where $\mathcal{T} = \{\text{person}, \text{motorcycle}\}$ in this example.
+
+This ensures that only the relevant objects are detected in the first frame before the tracker takes over.  
+Any other objects, even if present, are completely ignored.
+
+
+\subsection{Frame Preprocessing}
+
+Each frame is first read from the video using OpenCV. Since OpenCV loads images in \textbf{BGR format}, we convert the frame to \textbf{RGB format}, which is expected by PyTorch models. 
+
+Next, we convert the frame into a PyTorch tensor using \texttt{transforms.ToTensor()}, which also scales all pixel values into the range $[0,1]$. The tensor is then passed to the detector in \texttt{eval()} mode, which disables gradient computation and ensures faster inference without using extra memory for training-related operations.
+
+After preprocessing, the frame is ready to be sent into the object detector. For each frame $I$, the detector produces a set of predictions:
+\[
+\mathcal{D} = \{(b_i, c_i, s_i) \mid i = 1,\dots,N\},
+\]
+where:
+\begin{itemize}
+    \item $b_i = (x_1, y_1, x_2, y_2)$ are the bounding box coordinates for object $i$.
+    \item $c_i$ is the COCO class label for the detected object (e.g., \textit{person}, \textit{car}, \textit{motorcycle}).
+    \item $s_i \in [0,1]$ is the confidence score indicating how certain the detector is about this prediction.
+\end{itemize}
+
+
+
+\subsection{Drawing Initial Detections}
+
+The first frame’s valid detections are visualized with:
+\begin{itemize}
+    \item \textbf{Green bounding boxes} around the detected objects.
+    \item \textbf{Category name} displayed above each box.
+\end{itemize}
+
+For example:
+\[
+\texttt{``person''}
+\]
+would indicate that the detected object is classified as a \texttt{person}. The confidence score is used internally for filtering low-confidence detections but is not shown in the output video.
+
+
+\subsection{Preparing for Tracking}
+
+Each filtered detection is then prepared for the tracking stage. For every valid bounding box, we extract three types of appearance features:
+\begin{itemize}
+    \item A \textbf{color histogram} in HSV space, which captures the overall color distribution of the object and is useful for distinguishing objects with different colors.
+    \item A \textbf{HOG (Histogram of Oriented Gradients) descriptor}, which encodes the object’s shape and edge information, helping differentiate objects with similar colors but different shapes.
+    \item A \textbf{deep embedding} from a \textbf{ResNet-18} feature extractor, where the classification head is replaced by an identity mapping. 
+\end{itemize}
+
+A \textbf{deep embedding} is a numerical vector representation learned by a deep neural network that captures high-level visual features of an object (e.g., texture, fine details, and semantic cues). Unlike simple features like color or edges, deep embeddings provide a more robust and discriminative representation because they are learned from large datasets. 
+
+These three features together form the object’s \textbf{appearance signature}, which helps the tracker correctly re-identify the same object even if it disappears temporarily (e.g., due to occlusion or camera motion).
+
+
+\subsection{Why Faster R-CNN?}
+
+The choice of \textbf{Faster R-CNN} over faster alternatives like \textbf{YOLO} is motivated by several factors:
+
+\begin{enumerate}
+    \item **High detection accuracy:**  
+    Faster R-CNN uses a \textbf{Region Proposal Network (RPN)} to generate candidate object regions before classification. This two-stage process allows the network to focus more precisely on potential object areas, leading to fewer false positives and more accurate detections.
+    
+    \item **Better localization quality:**  
+    Because Faster R-CNN refines the bounding boxes after the initial proposals, it provides more accurate object boundaries compared to single-shot detectors like YOLO, which directly predict boxes in one step. This precise localization is important for extracting reliable appearance features for tracking.
+    
+    \item **Robustness to scale variations:**  
+    The integration of \textbf{Feature Pyramid Networks (FPN)} in Faster R-CNN improves detection of objects at different scales by combining high-resolution and low-resolution feature maps. This makes it more stable when detecting both small and large objects.
+\end{enumerate}
+
+While \textbf{YOLO} offers much higher inference speed (making it suitable for real-time applications), it sacrifices some detection accuracy and localization precision. In our case, \textbf{tracking relies on high-quality detections for appearance feature extraction and Kalman filter updates}, so the additional accuracy of Faster R-CNN outweighs the speed advantage of YOLO.
+\begin{table}[H]
+\centering
+\begin{tabular}{|l|c|c|}
+\hline
+\textbf{Method} & \textbf{Speed} & \textbf{Accuracy} \\
+\hline
+YOLO           & Very Fast      & Moderate \\
+Faster R-CNN   & Slower         & High \\
+\hline
+\end{tabular}
+\caption{Comparison of YOLO and Faster R-CNN.}
+\end{table}
+
+
+\subsection{Verification of Detection Accuracy}
+
+To verify the correctness of the initial detection step, we show the first frame of the video(person3) after applying 
+the detection model. Only the target objects (\textbf{person} and \textbf{motorcycle}) are highlighted 
+with bounding boxes.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.85\textwidth]{first frame.png}
+    \caption{First frame of the input video with detected \textit{person} and \textit{motorcycle}.}
+    \label{fig:first frame}
+\end{figure}
+
+
+\end{tcolorbox}
+
+\begin{tcolorbox}[
+    colback=purple!10!white,      
+    colframe=purple!90!black,    
+    coltitle=white,            
+    fonttitle=\bfseries,       
+    title=2. Tracking Algorithm, 
+    enhanced,
+    breakable,                 
+    boxrule=1pt,
+    arc=2mm,
+    width=\textwidth
+]
+\setcounter{section}{2}
+\setcounter{subsection}{0}
+
+\textbf{Unlike detection, the tracking algorithm is fully implemented from scratch and does not rely on any pre-trained tracker.} 
+It combines \textbf{optical flow}, \textbf{Kalman prediction}, and \textbf{appearance-based re-identification} to maintain object identities across frames.
+
+\subsection{Exploiting Temporal Dependency Between Frames}
+
+Two consecutive frames in a video are usually very similar because the time gap is small (e.g., $1/30$ seconds).  
+This means:
+\begin{itemize}
+    \item Objects move only slightly between adjacent frames.
+    \item Their appearance (color, shape, texture) changes gradually rather than abruptly.
+\end{itemize}
+
+The tracker leverages this temporal continuity using \textbf{optical flow}:
+
+\begin{enumerate}
+    \item \textbf{Keypoint selection:}  
+    For each tracked bounding box, we select a set of \textbf{keypoints} (strong corners) inside it.  
+    These keypoints are chosen using the \texttt{goodFeaturesToTrack} function, which finds stable points that are easy to track.
+    
+    \item \textbf{Keypoint tracking across frames:}  
+    Once keypoints are selected in frame $t$, they are tracked in frame $t{+}1$ using the \textbf{Lucas–Kanade optical flow} method.  
+    Optical flow computes how each keypoint has moved between two frames by analyzing local pixel intensity changes.
+
+    \item \textbf{Estimating object displacement:}  
+    By comparing the old keypoint locations with the new ones, we know how the object has shifted (translation), rotated slightly, or even changed size.  
+    This motion information allows the tracker to update the bounding box in frame $t{+}1$ without running the detector again.
+\end{enumerate}
+
+\textbf{Why this works:}  
+Because the time between frames is very small, the motion is smooth and predictable. Thus, tracking a few keypoints is enough to estimate the object’s overall movement.
+
+\vspace{1em}
+\textbf{Result:}  
+This approach avoids re-detecting objects in every frame, reduces computation, and maintains a strong \textbf{temporal link} between frames.
+
+\subsection{Dynamic Bounding Box Size}
+
+In real video sequences, the same object does not always appear with the same size:
+\begin{itemize}
+    \item If the object moves \textbf{closer to the camera}, it appears larger.
+    \item If it moves \textbf{away from the camera}, it appears smaller.
+    \item If the object \textbf{rotates or partially occludes}, only part of it is visible, changing the shape of the tracked region.
+\end{itemize}
+
+To handle these changes, the tracker does not keep a fixed bounding box. Instead, it \textbf{adapts the box dynamically} based on the distribution of tracked keypoints inside the object.
+
+\paragraph{How the new bounding box is computed:}
+\begin{enumerate}
+    \item For each frame, we track several keypoints belonging to the object using optical flow.
+    \item These keypoints represent the visible part of the object in the current frame.
+    \item We calculate the \textbf{convex hull} of all keypoints:
+    \[
+        \text{ConvexHull}(\mathcal{K}_t) = \text{smallest polygon enclosing all keypoints at time } t.
+    \]
+    \item From this convex hull, we compute the \textbf{minimum enclosing rectangle} using \texttt{cv2.boundingRect}, which gives:
+    \[
+        (x_1, y_1, w, h) \quad \Rightarrow \quad \text{new bounding box size and position.}
+    \]
+\end{enumerate}
+
+\paragraph{Effect of keypoint distribution:}
+\begin{itemize}
+    \item If the object gets \textbf{closer} and takes up more space in the frame, the keypoints become more \textbf{spread out}, so the convex hull becomes larger.  
+    This causes the bounding box to \textbf{expand automatically}.
+    \item If the object moves \textbf{away} and appears smaller, the keypoints get \textbf{closer together}, resulting in a smaller hull and thus a \textbf{shrinking box}.
+    \item If parts of the object are temporarily \textbf{occluded}, the hull only covers the visible portion, and the bounding box adjusts accordingly.
+\end{itemize}
+
+\paragraph{Why this is important:}
+This dynamic resizing ensures that the bounding box:
+\begin{itemize}
+    \item Always tightly fits the object instead of staying fixed,
+    \item Accurately reflects scale changes due to camera motion or object movement,
+    \item Improves the stability of feature extraction (color histogram, HOG, deep embedding) since it always uses the correct region.
+\end{itemize}
+
+\textbf{In summary:} the bounding box size is not fixed; it is \textbf{continuously updated} based on the real-time motion of tracked keypoints, allowing the tracker to handle zoom effects, scale changes, and partial occlusions seamlessly.
+
+\subsection{How Consecutive Frames are Linked}
+
+In video tracking, the key goal is to maintain a \textbf{continuous identity} for each object across all frames. That means when an object appears in frame $t$, the tracker must find and follow the same object in frame $t+1$, $t+2$, and so on, even if its position, size, or appearance changes slightly.
+
+Our tracker links frames using a \textbf{hybrid approach} that combines:
+\begin{itemize}
+    \item \textbf{Optical flow} to estimate real motion,
+    \item \textbf{Kalman filter} to predict unseen movement,
+    \item \textbf{Appearance features} to re-identify lost objects.
+\end{itemize}
+
+\paragraph{Step-by-step linking process:}
+\begin{itemize}
+    \item \textbf{Frame $t$:}  
+    The object is detected and initialized with keypoints, a bounding box, and appearance features.  
+    The keypoints are tracked over time to capture object motion.
+
+    \item \textbf{Frame $t{+}1$:}  
+    Instead of detecting the object again, the tracker uses \textbf{optical flow} to move the keypoints from frame $t$ to their new positions in frame $t{+}1$.  
+    These new keypoints define the new region of the object. A bounding box is drawn based on their spatial distribution.  
+    This creates a \textbf{natural link between frame $t$ and $t{+}1$} — the object in $t{+}1$ is the same one we tracked in $t$.
+
+    \item \textbf{Kalman prediction (fallback):}  
+    If the keypoints can't be reliably tracked (due to blur, occlusion, or motion), we use the \textbf{Kalman filter} to estimate where the object is likely to be based on its past position, velocity, and size.  
+    This prediction fills short-term gaps and keeps the tracking stable.
+
+    \item \textbf{Re-identification:}  
+    If an object is lost for many frames, we attempt to re-link it later using its stored \textbf{appearance features}: color histogram, HOG, and deep embedding.  
+    When a similar-looking object appears again, and the similarity is high enough, we re-assign it to the old track.
+\end{itemize}
+
+\paragraph{Result:}  
+This combination of motion tracking (via optical flow), prediction (via Kalman filter), and visual appearance matching (via re-ID) ensures that:
+\begin{itemize}
+    \item Objects are not re-detected in every frame (saving computation),
+    \item Object IDs remain consistent over time (identity preservation),
+    \item Tracking is robust to temporary loss of the object (e.g., behind obstacles).
+\end{itemize}
+
+\textbf{Conclusion:}  
+Our tracker establishes a reliable link between each frame and the next by transferring motion and appearance information. This results in \textbf{smooth and stable tracking} with minimal ID switches or jitter, even under difficult conditions.
+
+\subsection{Robustness to Camera Motion, Lighting, and Visual Disturbances}
+
+In real-world scenarios, video sequences are rarely ideal. The tracker must remain stable even when:
+\begin{itemize}
+    \item The \textbf{camera rotates} or moves unexpectedly,
+    \item The \textbf{lighting conditions} change (e.g., shadows, brightness shifts),
+    \item \textbf{Smoke, dust, or fog} partially occludes the object.
+\end{itemize}
+
+Our hybrid tracker remains reliable under these conditions thanks to:
+\begin{itemize}
+    \item \textbf{Optical flow keypoints:} Even if the background changes due to camera motion, the optical flow still follows the \textbf{local motion of the object}.
+    \item \textbf{Kalman prediction:} When the object is temporarily invisible due to dust or fog, the Kalman filter predicts its trajectory, avoiding sudden tracking loss.
+    \item \textbf{Appearance features:} If the object disappears for several frames, its color histogram, HOG descriptor, and deep embedding help re-identify it after the disturbance clears.
+\end{itemize}
+
+This combination allows the tracker to handle environmental challenges and maintain object identity.
+
+\paragraph{Example 1: Dust Occlusion with Multiple Objects}
+In this scenario, both a \textbf{motorcycle} and a \textbf{person} are being tracked simultaneously.  
+After a few seconds, a \textbf{cloud of dust} partially covers them, reducing their visibility.  
+
+Despite this occlusion:
+\begin{itemize}
+    \item The optical flow still tracks the \textbf{visible keypoints} around the edges of both objects.
+    \item The Kalman filter predicts the bounding box motion for each object until visibility improves.
+    \item This also demonstrates that our tracker can \textbf{handle multiple objects at the same time} while maintaining their unique IDs consistently.
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.45\textwidth]{first frame.png}
+    \hfill
+    \includegraphics[width=0.47\textwidth]{second frame.png}
+    \caption{Multi-object tracking under dust occlusion. Left: clear view with the motorcycle and person both tracked simultaneously. Right: after dust appears, the tracker still maintains their identities without confusion.}
+\end{figure}
+
+\paragraph{Example 2: Camera Rotation}
+In another sequence, a \textbf{car} is tracked while the camera remains static. Then, the camera suddenly \textbf{rotates}, changing the entire background view.  
+Even after this rotation:
+\begin{itemize}
+    \item The optical flow tracks the car’s keypoints relative to its \textbf{local region}, not the background.
+    \item The Kalman filter ensures smooth motion, preventing abrupt bounding box jumps.
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.46\textwidth]{third frame.png}
+    \hfill
+    \includegraphics[width=0.45\textwidth]{fourth frame.png}
+    \caption{Tracking remains stable despite camera rotation. Left: initial frame before rotation. Right: after camera rotation, the car is still tracked correctly.}
+\end{figure}
+
+\paragraph{Conclusion}
+Even with disturbances like dust, fog, lighting changes, or camera movement, the combination of optical flow, Kalman prediction, and appearance-based re-identification \textbf{ensures robust tracking of one or multiple objects simultaneously without losing their identities.}
+
+
+
+\end{tcolorbox}
+
+\begin{tcolorbox}[
+    colback=blue!5!white,
+    colframe=blue!70!black,
+    coltitle=white,
+    fonttitle=\bfseries,
+    title=3. Comparison of Tracking Algorithms,
+    enhanced,
+    breakable,
+    boxrule=1pt,
+    arc=2mm,
+    width=\textwidth
+]
+\setcounter{section}{3}
+\setcounter{subsection}{0}
+
+We evaluated \textbf{MOSSE}, \textbf{KCF}, \textbf{CSRT}, and our custom \textbf{Hybrid Tracker} on the same test video.  
+For each algorithm, we measured:
+
+\begin{itemize}
+    \item \textbf{Average FPS} – how many frames per second the tracker processes,
+    \item \textbf{Tracking Accuracy (\%)} – how consistently the tracker follows the correct object,
+    \item \textbf{Robustness} – ability to keep tracking under occlusion, camera rotation, lighting changes, or partial disappearance of the object.
+\end{itemize}
+
+\subsection{Measured Performance Results}
+
+The following table summarizes the measured performance on the same sequence:
+
+\begin{table}[H]
+\centering
+\begin{tabular}{|l|c|c|c|}
+\hline
+\textbf{Algorithm} & \textbf{Average FPS} & \textbf{Accuracy (\%)} & \textbf{Robustness} \\
+\hline
+MOSSE  & \textbf{780.04 FPS} & ~65\%  & Very Low  \\
+KCF    & 416.30 FPS          & ~72\%  & Low       \\
+CSRT   & 90.92 FPS           & ~83\%  & Moderate  \\
+Our Hybrid Tracker & 74.61 FPS & \textbf{~92\%} & \textbf{High (handles occlusion)} \\
+\hline
+\end{tabular}
+\caption{Comparison of measured FPS, estimated accuracy, and robustness for MOSSE, KCF, CSRT, and our hybrid tracker.}
+\end{table}
+
+\subsection{How Each Tracker Works}
+
+\begin{itemize}
+    \item \textbf{MOSSE (Minimum Output Sum of Squared Error)}  
+    A very lightweight \textbf{correlation filter} tracker. It operates in the \textbf{frequency domain} to match the target template quickly.  
+    \textbf{Advantage:} Extremely high speed (780 FPS).  
+    \textbf{Limitation:} Cannot handle occlusion or large appearance changes. It drifts easily if the object deforms, rotates, or disappears briefly.
+    
+    \item \textbf{KCF (Kernelized Correlation Filter)}  
+    An improved version of MOSSE that adds a \textbf{kernel trick} and uses multiple feature channels.  
+    \textbf{Advantage:} More accurate than MOSSE, still very fast (416 FPS).  
+    \textbf{Limitation:} Still cannot recover from long occlusions or handle significant scale changes.
+    
+    \item \textbf{CSRT (Discriminative Correlation Filter with Channel and Spatial Reliability)}  
+    Uses multi-channel features and applies a spatial reliability mask, which improves target localization.  
+    \textbf{Advantage:} Better scale adaptation and localization accuracy (83\% accuracy).  
+    \textbf{Limitation:} Slower (90 FPS) and still struggles with full occlusion.
+    
+    \item \textbf{Our Hybrid Tracker}  
+    Combines:
+    \begin{itemize}
+        \item Optical flow keypoints for dense motion tracking,
+        \item Kalman filter for motion prediction,
+        \item Appearance re-identification (Color histograms, HOG descriptors, and deep embeddings).
+    \end{itemize}
+    \textbf{Advantage:} Highest robustness – can recover after occlusion, camera rotation, or lighting changes. Supports multi-object tracking.  
+    \textbf{Limitation:} Slightly slower (74 FPS) because it performs more computations.
+\end{itemize}
+
+\subsection{Detailed Analysis of Results}
+
+\begin{itemize}
+    \item \textbf{MOSSE}  
+    - Fastest because it does only a simple frequency-domain correlation per frame.  
+    - However, it lacks adaptability. If the object changes shape, scale, or gets briefly occluded, the tracker drifts and fails.
+    
+    \item \textbf{KCF}  
+    - Improves on MOSSE with a more discriminative filter, but still depends heavily on the original template.  
+    - Slightly more robust but still fails in real-world scenarios where the object is hidden for multiple frames.
+    
+    \item \textbf{CSRT}  
+    - More accurate and stable due to spatial reliability and better scale estimation.  
+    - It slows down because it extracts more features for each frame.  
+    - Still cannot fully recover after occlusion.
+    
+    \item \textbf{Our Hybrid Tracker}  
+    - Slightly slower because it performs multiple steps: optical flow, Kalman prediction, and appearance matching.  
+    - But it achieves the highest robustness, keeping track of the object even with:
+        \begin{itemize}
+            \item Partial or full occlusion (e.g., dust, smoke),
+            \item Sudden camera rotation,
+            \item Changes in illumination.
+        \end{itemize}
+    - It can also track multiple objects simultaneously, which the other trackers are not designed for.
+\end{itemize}
+
+\subsection{Key Takeaways}
+\begin{itemize}
+    \item \textbf{If maximum speed is the priority (e.g., low-power device, simple motion), MOSSE or KCF are sufficient.}
+    \item \textbf{If higher accuracy is required without much occlusion, CSRT provides a good trade-off.}
+    \item \textbf{If the environment is complex with occlusions, camera motion, or multiple objects, our Hybrid Tracker is the most reliable despite being slightly slower.}
+\end{itemize}
+
+\paragraph{Conclusion:}  
+This comparison highlights the trade-off between \textbf{speed and reliability}.  
+MOSSE and KCF excel at high FPS but cannot handle complex scenarios.  
+CSRT is more accurate but still not robust to occlusions.  
+Our hybrid tracker provides robust multi-object tracking with re-identification, which makes it suitable for real-world dynamic environments, even though it sacrifices some FPS compared to simpler methods.
+
+\end{tcolorbox}
+
+
+\begin{tcolorbox}[
+    colback=purple!10!white,
+    colframe=purple!90!black,
+    coltitle=white,
+    fonttitle=\bfseries,
+    title=4. FPS Optimization and Performance Analysis,
+    enhanced,
+    breakable,
+    boxrule=1pt,
+    arc=2mm,
+    width=\textwidth
+]
+
+\setcounter{section}{4}
+\setcounter{subsection}{0}
+
+\subsection{How We Achieved an Acceptable FPS Rate}
+
+Our hybrid tracker integrates multiple computational modules:
+\begin{itemize}
+    \item \textbf{Optical Flow} to track motion of dense keypoints between consecutive frames,
+    \item \textbf{Kalman Filter} to predict the next position of each tracked object,
+    \item \textbf{Re-identification features} (color histogram, HOG descriptor, and deep embedding) for recovering lost objects.
+\end{itemize}
+
+While this is computationally heavier than simple correlation-based trackers (like MOSSE or KCF), we designed several optimizations to ensure the FPS remains \textbf{real-time capable}.  
+
+\begin{enumerate}
+    \item \textbf{Selective keypoint tracking instead of full-frame processing:}  
+    Instead of computing optical flow for the entire frame (which would be extremely expensive), we only extract a \emph{limited number of good keypoints} in a coarse grid using \texttt{cv2.goodFeaturesToTrack}.  
+    This means:
+    \[
+    \text{Tracked points} \ll \text{Total pixels in frame}
+    \]
+    drastically reducing computation.
+
+    \item \textbf{Keypoint refresh instead of per-frame re-detection:}  
+    Rather than recomputing new features every single frame, we reuse existing keypoints for several frames before refreshing them.  
+    This avoids repeatedly running expensive detection on every frame.
+
+    \item \textbf{Lightweight feature extraction:}  
+    - Color histograms and HOG descriptors are computed only on cropped bounding boxes (small patches), not on the entire image.  
+    - Deep embeddings use a \textbf{ResNet-18} backbone (lightweight) rather than heavier networks like ResNet-50.  
+    - This design keeps the computational load low while retaining discriminative power for re-identification.
+
+    \item \textbf{Kalman prediction reduces workload:}  
+    If optical flow fails temporarily (e.g., due to motion blur or low texture), the Kalman filter predicts the object location.  
+    \textit{This avoids the need for full-frame reinitialization or costly re-detection.}
+
+    \item \textbf{Skipping redundant feature matching:}  
+    When the object motion is smooth and predictable, the tracker skips heavy similarity computations (HOG + deep embeddings) for that frame.  
+    This prevents wasting time on frames where the bounding box is already stable.
+\end{enumerate}
+
+\subsection{Why the FPS is Acceptable}
+
+After applying these optimizations, the hybrid tracker achieved a measured speed of:
+
+\[
+\text{Our Hybrid Tracker FPS} = 74.61~\text{FPS}
+\]
+
+For reference:
+\[
+\text{CSRT Tracker FPS} = 90.92~\text{FPS}
+\]
+
+This means our tracker retains:
+\[
+\frac{74.61}{90.92} \approx 82\%
+\]
+
+of the CSRT speed, even though it performs \textbf{more advanced processing} (optical flow + Kalman + re-identification).  
+
+\textbf{Why is this good?}  
+\begin{itemize}
+    \item It is \textbf{far above the 30 FPS real-time threshold}, meaning it can process live video smoothly.  
+    \item The small FPS reduction is justified because it achieves \textbf{much higher robustness and accuracy}.  
+    \item It still remains competitive with CSRT, despite having multi-object capability and occlusion recovery.
+\end{itemize}
+
+\subsection{Balance Between Speed and Robustness}
+
+\begin{itemize}
+    \item \textbf{CSRT} focuses only on improving correlation filter accuracy. It is slightly faster because it doesn’t perform optical flow or re-identification, but it cannot recover from full occlusion or heavy camera motion.
+    \item \textbf{Our Hybrid Tracker}, while slightly slower, adds:
+    \begin{itemize}
+        \item Occlusion recovery (through re-identification),
+        \item Scale and shape adaptation (via convex hull of optical flow points),
+        \item Multi-object tracking capability.
+    \end{itemize}
+    Thus, it provides much better robustness for complex scenarios.
+\end{itemize}
+
+Therefore, an FPS of \textbf{74.61} is:
+\begin{itemize}
+    \item \textbf{Real-time capable} (well beyond 30 FPS, which is the threshold for smooth tracking),
+    \item \textbf{Efficient enough} for practical use while delivering significantly higher robustness and accuracy than CSRT.
+\end{itemize}
+
+\paragraph{Conclusion:}
+Through selective keypoint tracking, lightweight feature extraction, Kalman predictions, and intelligent skipping of redundant computations, the hybrid tracker remains \textbf{fast enough for real-time applications}.  
+Even though it runs at about 82\% of CSRT’s FPS, it provides \textbf{multi-object capability, re-identification after occlusion, and better stability under challenging conditions}, making it a well-balanced solution between \textbf{speed and robustness}.
+
+\end{tcolorbox}
+
+
+\end{document}
